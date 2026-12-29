@@ -1,116 +1,311 @@
+
 #include <Geode/Geode.hpp>
 #include <Geode/modify/PlayLayer.hpp>
 #include <Geode/modify/PlayerObject.hpp>
 
 #include <algorithm>
 #include <chrono>
-#include <random>
+#include <cstdint>
+#include <vector>
 
 using namespace geode::prelude;
 
 namespace {
-    PlayLayer* g_currentPlayLayer = nullptr;
-
-    std::mt19937& rng() {
-        static std::mt19937 engine{ std::random_device{}() };
-        return engine;
-    }
-
-    int randomInt(int low, int high) {
-        return std::uniform_int_distribution<int>(low, high)(rng());
-    }
-
-    bool chance(int percent) {
-        return randomInt(1, 100) <= std::clamp(percent, 0, 100);
-    }
 
     using Clock = std::chrono::steady_clock;
 
-    struct BotState {
-        Clock::time_point nextAction = Clock::now();
-        Clock::time_point releaseAt = Clock::now();
-        bool holding = false;
-        bool hasScheduledAction = false;
+    enum class MacroState {
+        Idle,
+        Recording,
+        ReplayPending,
+        Replaying
     };
+
+    struct InputEvent {
+        int64_t timeMs;
+        int button;
+        bool pressed;
+    };
+
+    PlayLayer* g_currentPlayLayer = nullptr;
+
+    MacroState g_state = MacroState::Idle;
+
+    std::vector<InputEvent> g_events;
+    std::vector<int> g_heldButtons;
+
+    Clock::time_point g_recordStart;
+    Clock::time_point g_replayStart;
+
+    size_t g_replayIndex = 0;
+
+    bool g_timelineStarted = false;
+    bool g_injectedInput = false;
+
+    int64_t elapsedMs(Clock::time_point start) {
+        return std::chrono::duration_cast<
+            std::chrono::milliseconds
+        >(Clock::now() - start).count();
+    }
+
+    void startRecording() {
+        g_events.clear();
+        g_heldButtons.clear();
+
+        g_state = MacroState::Recording;
+        g_timelineStarted = false;
+        g_replayIndex = 0;
+
+        log::info("LuckyMacro: Recording started.");
+    }
+
+    void recordInput(PlayerButton button, bool pressed) {
+        if (g_state != MacroState::Recording || g_injectedInput)
+            return;
+
+        if (!g_timelineStarted) {
+            g_recordStart = Clock::now();
+            g_timelineStarted = true;
+        }
+
+        g_events.push_back({
+            elapsedMs(g_recordStart),
+            static_cast<int>(button),
+            pressed
+        });
+    }
+
+    void startReplay() {
+        if (g_events.empty()) {
+            startRecording();
+            return;
+        }
+
+        g_state = MacroState::Replaying;
+        g_replayStart = Clock::now();
+        g_replayIndex = 0;
+        g_heldButtons.clear();
+
+        log::info(
+            "LuckyMacro: Replay started. Events: {}",
+            g_events.size()
+        );
+    }
+
+    void updateHeldButtons(int button, bool pressed) {
+        auto it = std::find(
+            g_heldButtons.begin(),
+            g_heldButtons.end(),
+            button
+        );
+
+        if (pressed) {
+            if (it == g_heldButtons.end())
+                g_heldButtons.push_back(button);
+        }
+        else {
+            if (it != g_heldButtons.end())
+                g_heldButtons.erase(it);
+        }
+    }
+
+    void releaseHeldButtons(PlayerObject* player) {
+        if (!player) return;
+
+        g_injectedInput = true;
+
+        for (int button : g_heldButtons) {
+            player->releaseButton(
+                static_cast<PlayerButton>(button)
+            );
+        }
+
+        g_injectedInput = false;
+        g_heldButtons.clear();
+    }
+
 }
 
-// Keep our own PlayLayer pointer. In 2.2091, relying on PlayLayer::get() can
-// read a misplaced GameManager field in some binding builds.
+// --------------------------------------------------
+// PLAY LAYER
+// --------------------------------------------------
+
 class $modify(LuckyMacroPlayLayer, PlayLayer) {
+
     bool init(GJGameLevel* level, bool dontCreateObjects) {
-        if (!PlayLayer::init(level, dontCreateObjects)) return false;
+
+        if (!PlayLayer::init(level, dontCreateObjects))
+            return false;
+
         g_currentPlayLayer = this;
+
+        startRecording();
+
+        log::info("LuckyMacro: Level initialized.");
+
         return true;
     }
 
+    void resetLevel() {
+
+        PlayLayer::resetLevel();
+
+        if (g_state == MacroState::ReplayPending) {
+            startReplay();
+        }
+        else if (
+            g_state == MacroState::Recording &&
+            !g_events.empty()
+        ) {
+            startReplay();
+        }
+    }
+
     void onQuit() {
-        if (g_currentPlayLayer == this) g_currentPlayLayer = nullptr;
+
+        if (g_currentPlayLayer == this)
+            g_currentPlayLayer = nullptr;
+
+        g_state = MacroState::Idle;
+
+        g_events.clear();
+        g_heldButtons.clear();
+
+        g_replayIndex = 0;
+        g_timelineStarted = false;
+
         PlayLayer::onQuit();
     }
+
 };
 
-// This prototype deliberately does NOT inspect upcoming level objects.
-// It sends probabilistic inputs; it is a test harness, not a true level solver.
+// --------------------------------------------------
+// PLAYER OBJECT
+// --------------------------------------------------
+
 class $modify(LuckyMacroPlayer, PlayerObject) {
-    struct Fields {
-        BotState bot;
-    };
+
+    bool pushButton(PlayerButton button) {
+
+        bool result = PlayerObject::pushButton(button);
+
+        auto* layer = g_currentPlayLayer;
+
+        if (
+            layer &&
+            layer->m_player1 == this &&
+            !g_injectedInput
+        ) {
+            recordInput(button, true);
+        }
+
+        return result;
+    }
+
+    bool releaseButton(PlayerButton button) {
+
+        bool result = PlayerObject::releaseButton(button);
+
+        auto* layer = g_currentPlayLayer;
+
+        if (
+            layer &&
+            layer->m_player1 == this &&
+            !g_injectedInput
+        ) {
+            recordInput(button, false);
+        }
+
+        return result;
+    }
 
     void update(float dt) {
+
         PlayerObject::update(dt);
 
         auto* mod = Mod::get();
-        auto now = Clock::now();
-        auto& state = m_fields->bot;
-
-        // Always release a synthetic hold when disabled or leaving gameplay.
-        if (!mod->getSettingValue<bool>("enabled")) {
-            if (state.holding) this->releaseButton(PlayerButton::Jump);
-            state = BotState{};
-            return;
-        }
-
-        // Only automate player one in the active level.
         auto* layer = g_currentPlayLayer;
-        if (!layer || layer->m_isPaused || layer->m_player1 != this || this->m_isDead) {
-            if (state.holding) this->releaseButton(PlayerButton::Jump);
-            state.holding = false;
-            state.hasScheduledAction = false;
+
+        if (!mod->getSettingValue<bool>("enabled")) {
+            if (layer && layer->m_player1 == this)
+                releaseHeldButtons(this);
+
             return;
         }
 
-        if (state.holding && now >= state.releaseAt) {
-            this->releaseButton(PlayerButton::Jump);
-            state.holding = false;
+        if (
+            !layer ||
+            layer->m_isPaused ||
+            layer->m_player1 != this
+        ) {
+            return;
         }
 
-        if (!state.hasScheduledAction) {
-            state.nextAction = now + std::chrono::milliseconds(100);
-            state.hasScheduledAction = true;
+        // Detect death and prepare the next replay.
+        if (this->m_isDead) {
+
+            if (
+                g_state == MacroState::Recording ||
+                g_state == MacroState::Replaying
+            ) {
+                g_state = MacroState::ReplayPending;
+
+                log::info("LuckyMacro: Attempt ended.");
+            }
+
+            return;
         }
 
-        if (now < state.nextAction) return;
+        // Replay recorded inputs.
+        if (g_state != MacroState::Replaying)
+            return;
 
-        int interval = mod->getSettingValue<int>("interval-ms");
-        int holdMs = mod->getSettingValue<int>("hold-ms");
-        int mistakes = mod->getSettingValue<int>("mistake-rate");
+        int64_t currentTime = elapsedMs(g_replayStart);
 
-        // Difficulty-like variation: cadence is jittered and mistakes can skip an input.
-        // It is not based on the actual level difficulty or obstacle layout.
-        int jitter = randomInt(-interval / 4, interval / 4);
-        state.nextAction = now + std::chrono::milliseconds(std::max(45, interval + jitter));
+        while (
+            g_replayIndex < g_events.size() &&
+            g_events[g_replayIndex].timeMs <= currentTime
+        ) {
 
-        if (chance(mistakes)) return;
+            const auto& event = g_events[g_replayIndex];
 
-        if (!state.holding) {
-            this->pushButton(PlayerButton::Jump);
-            state.holding = true;
-            int holdJitter = randomInt(-holdMs / 3, holdMs / 3);
-            state.releaseAt = now + std::chrono::milliseconds(std::max(25, holdMs + holdJitter));
+            auto button = static_cast<PlayerButton>(
+                event.button
+            );
+
+            g_injectedInput = true;
+
+            if (event.pressed) {
+                this->pushButton(button);
+            }
+            else {
+                this->releaseButton(button);
+            }
+
+            g_injectedInput = false;
+
+            updateHeldButtons(
+                event.button,
+                event.pressed
+            );
+
+            g_replayIndex++;
         }
     }
+
 };
 
+// --------------------------------------------------
+// MOD LOADED
+// --------------------------------------------------
+
 $on_mod(Loaded) {
-    log::info("LuckyMacro loaded. Experimental random-input mode only; no obstacle solver is included.");
+
+    log::info("================================");
+    log::info("LuckyMacro loaded!");
+    log::info("Mode: Record & Replay");
+    log::info("Input recording: Enabled");
+    log::info("Input replay: Enabled");
+    log::info("================================");
+
 }

@@ -1,0 +1,42 @@
+{
+  "geode": "6.0.0",
+  "gd": { "android": "2.2091", "win": "2.2091" },
+  "id": "luckymacro.fullauto",
+  "name": "LuckyMacro - Full Auto",
+  "version": "v0.1.0",
+  "developer": "LuckyMacro Project",
+  "description": "Experimental probabilistic auto-input prototype for Geometry Dash 2.2091.",
+  "tags": ["gameplay", "utility", "experimental"],
+  "settings": {
+    "enabled": {
+      "name": "Enable experimental auto-input",
+      "description": "Automatically sends imperfect jump/hold inputs while playing.",
+      "type": "bool",
+      "default": false
+    },
+    "mistake-rate": {
+      "name": "Mistake rate (%)",
+      "description": "Higher values add more missed or mistimed inputs.",
+      "type": "int",
+      "default": 25,
+      "min": 0,
+      "max": 90
+    },
+    "interval-ms": {
+      "name": "Base input interval (ms)",
+      "description": "Experimental input cadence. This is not obstacle detection.",
+      "type": "int",
+      "default": 360,
+      "min": 80,
+      "max": 1200
+    },
+    "hold-ms": {
+      "name": "Base hold duration (ms)",
+      "description": "Experimental hold length for flight modes.",
+      "type": "int",
+      "default": 110,
+      "min": 30,
+      "max": 600
+    }
+  }
+}

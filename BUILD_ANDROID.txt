@@ -1,0 +1,12 @@
+ANDROID QUICK BUILD
+
+1. Install Geode CLI and Android NDK on a PC.
+2. Set ANDROID_NDK_ROOT.
+3. Run:
+   geode sdk install-binaries -p android64
+   geode build -p android64
+4. Copy build-android64/luckymacro.fullauto.geode (actual filename may include version/platform suffix) to:
+   /storage/emulated/0/Android/media/com.geode.launcher/game/geode/mods/
+5. Launch Geometry Dash via Geode Launcher.
+
+This source has not been compiled or tested in this environment. Treat it as an experimental starter project, not a verified installable .geode binary.
